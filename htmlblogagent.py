@@ -1,4 +1,5 @@
 import streamlit as st
+import streamlit.components.v1 as components
 import ftplib
 import re
 import json
@@ -6,6 +7,7 @@ import mammoth
 from io import BytesIO
 from datetime import datetime
 import os
+import tempfile
 
 st.set_page_config(page_title="BPA Blog Agent", page_icon="✍️", layout="wide")
 
@@ -13,6 +15,9 @@ st.markdown("""
 <style>
     .main .block-container { max-width: 960px; padding-top: 2rem; }
     #MainMenu, footer, header { visibility: hidden; }
+    /* keep the button that reopens a closed sidebar (its name varies by Streamlit version) */
+    [data-testid="stExpandSidebarButton"], [data-testid="stSidebarCollapsedControl"],
+    [data-testid="collapsedControl"] { visibility: visible; }
     .blog-preview {
         font-family: Arial, sans-serif;
         max-width: 780px;
@@ -64,7 +69,7 @@ st.markdown("""
 # ── Sidebar ───────────────────────────────────────────────────────────────────
 with st.sidebar:
     st.markdown("## ✍️ BPA Blog Agent")
-    st.caption("Upload Word file → preview → publish via FTP.")
+    st.caption("Upload or paste from Word → preview → publish via FTP.")
     st.divider()
 
     st.markdown("#### 🔑 FTP Credentials")
@@ -84,13 +89,16 @@ with st.sidebar:
 
     st.divider()
     st.markdown("#### 📄 Upload Blog File")
-    uploaded_file = st.file_uploader("Upload Word file (.docx)", type=["docx"])
+    uploaded_file = st.file_uploader("Upload Word file (.docx)", type=["docx"],
+                                     key=f"upload_{st.session_state.get('input_round', 0)}")
     if uploaded_file:
         st.success(f"✅ {uploaded_file.name}")
 
     st.divider()
     if st.button("🗑️ Clear all", use_container_width=True):
         st.session_state.parsed_doc       = None
+        st.session_state.pasted_doc       = None
+        st.session_state.input_round      = st.session_state.get("input_round", 0) + 1  # empties the upload box
         st.session_state.show_guidelines  = False
         st.session_state.previewing_draft = None
         st.rerun()
@@ -109,7 +117,7 @@ def clean_slug(slug):
 def parse_faq_qa_format(faq_html):
     plain = re.sub('<[^>]+>', '\n', faq_html)
     plain = re.sub(r'\n+', '\n', plain).strip()
-    pairs = re.findall(r'Q[:\.]?\s*(.+?)\s*A[:\.]?\s*(.+?)(?=Q[:\.]|$)', plain, re.DOTALL)
+    pairs = re.findall(r'^Q[:\.]\s*(.+?)\s*^A[:\.]\s*(.+?)(?=^Q[:\.]|\Z)', plain, re.DOTALL | re.MULTILINE)
     result = []
     for q, a in pairs:
         q = q.strip().rstrip("?") + "?"
@@ -450,7 +458,7 @@ def extract_fields(html):
 
     faq_html  = ""
     faq_match = re.search(
-        r"(?i)(<h[2-3][^>]*>.*?(?:faq|frequently\s*asked).*?</h[2-3]>)(.*?)(?=<h[1-3](?!\w)|$)",
+        r"(?i)(<h[2-3][^>]*>(?:(?!</h[2-3]>).)*?(?:faq|frequently\s*asked).*?</h[2-3]>)(.*?)(?=<h[1-3](?!\w)|$)",
         clean, re.DOTALL
     )
     if faq_match:
@@ -473,25 +481,228 @@ def extract_fields(html):
         "body_html":        body_html,
     }
 
+# ── Paste-from-Word box ───────────────────────────────────────────────────────
+# A normal Streamlit text box throws away formatting, so this small component reads
+# the formatted clipboard content and converts it to the same simple HTML that
+# mammoth produces for uploaded files.
+PASTE_BOX_HTML = r"""<!DOCTYPE html>
+<html><head><meta charset="utf-8"><style>
+  * { box-sizing: border-box; }
+  body { margin: 0; font-family: Arial, sans-serif; color: #1a1a1a; }
+  #editor { height: 340px; overflow: auto; background: #fff; border: 1px solid #cbd5e1;
+            border-radius: 8px; padding: 1rem 1.25rem; line-height: 1.6; }
+  #editor:focus { outline: 2px solid #1d4ed8; }
+  #editor:empty::before { content: attr(data-placeholder); color: #6b7280; }
+  #editor table { border-collapse: collapse; } #editor td, #editor th { border: 1px solid #ccc; padding: 4px 8px; }
+  #bar { display: flex; gap: 8px; align-items: center; margin-top: 10px; }
+  button { font-size: 14px; padding: 8px 16px; border-radius: 8px; border: 1px solid #cbd5e1; background: #fff; color: #1a1a1a; cursor: pointer; }
+  #use { background: #1d4ed8; border-color: #1d4ed8; color: #fff; }
+  #msg { font-size: 13px; background: #fff7ed; color: #9a3412; border-radius: 6px; padding: 6px 10px; }
+  #msg:empty { display: none; }
+</style></head><body>
+<div id="editor" contenteditable="true" role="textbox" aria-multiline="true" aria-label="Paste your blog from Word"
+     data-placeholder="Click here and press Ctrl+V to paste your blog from Word"></div>
+<div id="bar"><button id="use">Use this content</button><button id="clear">Clear</button><span id="msg" role="status"></span></div>
+<script>
+const editor = document.getElementById("editor"), msg = document.getElementById("msg");
+let skippedImages = 0;
+const BLOCKS = "p,div,h1,h2,h3,h4,h5,h6,ul,ol,li,table,section,article,blockquote,[role=heading]";
+const esc = s => s.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;").replace(/"/g, "&quot;");
+const styleOf = el => (el.getAttribute("style") || "").toLowerCase();
+const tidy = s => s.replace(/ +/g, " ").replace(/^(?: |<br>)+|(?: |<br>)+$/g, "");
+
+function inline(node, inHeading) {
+  let out = "";
+  for (const n of node.childNodes) {
+    if (n.nodeType === 3) { out += esc(n.nodeValue.replace(/[\s\u00a0]+/g, " ")); continue; }
+    if (n.nodeType !== 1) continue;
+    const tag = n.tagName.toLowerCase(), style = styleOf(n);
+    if (tag === "br") { out += "<br>"; continue; }
+    if (tag === "img") {
+      const src = n.getAttribute("src") || "";
+      if (/^data:image\//i.test(src)) out += `<img src="${esc(src)}" alt="${esc(n.getAttribute("alt") || "")}">`;
+      else skippedImages++;
+      continue;
+    }
+    let inner = inline(n, inHeading);
+    if (n.matches("p,div,li") && out && inner.trim()) out += "<br>";
+    if (!inner.trim()) { out += inner; continue; }
+    const weight = (style.match(/(?<![-\w])font-weight:\s*(\w+)/) || [])[1];
+    const bold = weight ? (weight === "bold" || parseInt(weight) >= 600) : (tag === "b" || tag === "strong");
+    const slant = (style.match(/(?<![-\w])font-style:\s*(\w+)/) || [])[1];
+    const italic = slant ? slant === "italic" : (tag === "i" || tag === "em");
+    if (tag === "sup" || tag === "sub") inner = `<${tag}>${inner}</${tag}>`;
+    if (italic) inner = `<em>${inner}</em>`;
+    if (bold && !inHeading) inner = `<strong>${inner}</strong>`;
+    if (tag === "a") {
+      const href = (n.getAttribute("href") || "").trim();
+      if (/^(https?:|mailto:|tel:)/i.test(href)) inner = `<a href="${esc(href)}">${inner}</a>`;
+    }
+    out += inner;
+  }
+  return out;
+}
+
+function walkList(list, depth, out) {
+  for (const li of list.children) {
+    if (li.matches("ul,ol")) { walkList(li, depth + 1, out); continue; }
+    const copy = li.cloneNode(true);
+    copy.querySelectorAll("ul,ol").forEach(x => x.remove());
+    const html = tidy(inline(copy));
+    const level = parseInt(li.getAttribute("aria-level") || li.getAttribute("data-aria-level")) || depth;
+    if (html) out.push({ li: true, ordered: list.tagName === "OL", level, html });
+    for (const sub of li.querySelectorAll("ul,ol"))
+      if (sub.parentElement.closest("li") === li) walkList(sub, depth + 1, out);
+  }
+}
+
+function tableHtml(table) {
+  let out = "<table>";
+  for (const row of table.rows) {
+    out += "<tr>";
+    for (const cell of row.cells) {
+      const tag = cell.tagName.toLowerCase();
+      const span = ["colspan", "rowspan"].map(a => parseInt(cell.getAttribute(a)) > 1 ? ` ${a}="${parseInt(cell.getAttribute(a))}"` : "").join("");
+      out += `<${tag}${span}>${render(collect(cell))}</${tag}>`;
+    }
+    out += "</tr>";
+  }
+  return out + "</table>";
+}
+
+function collect(root) {
+  const out = [];
+  let loose = document.createElement("div");
+  const flush = () => {
+    const html = tidy(inline(loose));
+    if (html) out.push({ html: `<p>${html}</p>` });
+    loose = document.createElement("div");
+  };
+  for (const n of [...root.childNodes]) {
+    if (n.nodeType === 3) { loose.appendChild(n.cloneNode()); continue; }
+    if (n.nodeType !== 1) continue;
+    if (!n.matches(BLOCKS) && !n.querySelector(BLOCKS)) { loose.appendChild(n.cloneNode(true)); continue; }
+    flush();
+    const tag = n.tagName.toLowerCase();
+    const level = /^h[1-6]$/.test(tag) ? +tag[1]
+      : n.getAttribute("role") === "heading" ? Math.min(6, parseInt(n.getAttribute("aria-level")) || 2) : 0;
+    const wordList = tag === "p" && styleOf(n).match(/mso-list:\s*l\d+\s+level(\d+)/);
+    if (level) {
+      const html = tidy(inline(n, true));
+      if (html) out.push({ html: `<h${level}>${html}</h${level}>` });
+    } else if (wordList) {
+      const html = tidy(inline(n));
+      if (html) out.push({ li: true, ordered: n.dataset.ordered === "1", level: +wordList[1], html });
+    } else if (tag === "ul" || tag === "ol") walkList(n, 1, out);
+    else if (tag === "table") out.push({ html: tableHtml(n) });
+    else if (n.querySelector(BLOCKS)) out.push(...collect(n));
+    else {
+      const html = tidy(inline(n));
+      if (html) out.push({ html: `<p>${html}</p>` });
+    }
+  }
+  flush();
+  return out;
+}
+
+function render(blocks) {
+  let out = "";
+  const open = [];                       // currently open lists, outermost first
+  const close = () => { out += "</li></" + open.pop() + ">"; };
+  for (const b of blocks) {
+    if (!b.li) { while (open.length) close(); out += b.html; continue; }
+    const tag = b.ordered ? "ol" : "ul";
+    const level = Math.min(b.level, open.length + 1);
+    while (open.length > level) close();
+    if (open.length === level && open[level - 1] !== tag) close();
+    if (open.length === level) out += "</li><li>";
+    else { out += `<${tag}><li>`; open.push(tag); }
+    out += b.html;
+  }
+  while (open.length) close();
+  return out;
+}
+
+function clean(html) {
+  const doc = new DOMParser().parseFromString(html, "text/html");   // inert: nothing in it runs or loads
+  doc.querySelectorAll("style,script,title,meta,link,xml,del,.MsoCommentReference").forEach(x => x.remove());
+  for (const el of [...doc.querySelectorAll("[style]")]) {
+    const style = styleOf(el);
+    if (/mso-element:\s*comment-list/.test(style)) el.remove();
+    else if (/mso-list:\s*ignore/.test(style)) {                    // Word's typed-out bullet or number
+      const p = el.closest("p");
+      if (p && /^\s*\(?[0-9a-z]+[.)]/i.test(el.textContent)) p.dataset.ordered = "1";
+      el.remove();
+    }
+  }
+  return render(collect(doc.body));
+}
+
+editor.addEventListener("paste", e => {
+  e.preventDefault();
+  const html = e.clipboardData.getData("text/html"), text = e.clipboardData.getData("text/plain");
+  const all = editor.textContent.trim(), sel = String(getSelection()).trim();
+  const replace = !all || sel.length >= all.length;
+  if (replace) skippedImages = 0;
+  const cleaned = html ? clean(html)
+    : text.split(/\r?\n/).filter(l => l.trim()).map(l => `<p>${esc(l.trim())}</p>`).join("");
+  if (replace) editor.innerHTML = cleaned;
+  else document.execCommand("insertHTML", false, cleaned);
+  msg.textContent = !html ? "This paste had no formatting, so headings were lost. Copy straight from Word."
+    : skippedImages ? `${skippedImages} image(s) can't be pasted. Upload the .docx to keep images.` : "";
+});
+
+const send = (type, data) => parent.postMessage({ isStreamlitMessage: true, type, ...data }, "*");
+document.getElementById("clear").onclick = () => { editor.innerHTML = ""; msg.textContent = ""; skippedImages = 0; editor.focus(); };
+document.getElementById("use").onclick = () => {
+  const images = skippedImages, html = clean(editor.innerHTML);
+  skippedImages = images;
+  if (!html) { msg.textContent = "Paste your blog first."; return; }
+  send("streamlit:setComponentValue", { dataType: "json", value: { id: Date.now(), html, skipped_images: images } });
+};
+send("streamlit:componentReady", { apiVersion: 1 });
+send("streamlit:setFrameHeight", { height: 400 });
+</script></body></html>"""
+
+@st.cache_resource
+def get_paste_box():
+    folder = tempfile.mkdtemp(prefix="bpa_paste_box_")
+    with open(os.path.join(folder, "index.html"), "w", encoding="utf-8") as f:
+        f.write(PASTE_BOX_HTML)
+    return components.declare_component("word_paste_box", path=folder)
+
+def go_to_page(name):
+    st.session_state.page             = name
+    st.session_state.previewing_draft = None
+
+def paste_another():
+    st.session_state.pasted_doc = None
+
 # ── Session state ─────────────────────────────────────────────────────────────
 if "parsed_doc"       not in st.session_state: st.session_state.parsed_doc       = None
+if "pasted_doc"       not in st.session_state: st.session_state.pasted_doc       = None
+if "page"             not in st.session_state: st.session_state.page             = "upload"
 if "show_guidelines"  not in st.session_state: st.session_state.show_guidelines  = False
 if "previewing_draft" not in st.session_state: st.session_state.previewing_draft = None
 
 # ── Parse on upload ───────────────────────────────────────────────────────────
-if uploaded_file and st.session_state.parsed_doc is None:
+# Each upload is read once, so it can't replace a post you paste afterwards.
+if uploaded_file and uploaded_file.file_id != st.session_state.get("last_upload_id"):
     with st.spinner("Reading your Word file..."):
-        html   = parse_docx(uploaded_file.read())
-        fields = extract_fields(html)
-        st.session_state.parsed_doc = fields
+        st.session_state.parsed_doc     = extract_fields(parse_docx(uploaded_file.getvalue()))
+        st.session_state.last_upload_id = uploaded_file.file_id
+        go_to_page("upload")
 
-doc = st.session_state.parsed_doc
+# Each page keeps its own post, so switching pages never loses the other one.
+on_paste_page = st.session_state.page == "paste"
+doc_key       = "pasted_doc" if on_paste_page else "parsed_doc"
+doc           = st.session_state[doc_key]
 
 # ── Page header ───────────────────────────────────────────────────────────────
 col_title, col_test, col_guide = st.columns([5, 1, 1])
 with col_title:
     st.markdown("## ✍️ BPA Blog Publishing Agent")
-    st.caption("Upload Word file → preview → save draft or publish via FTP.")
+    st.caption("Upload or paste from Word → preview → save draft or publish via FTP.")
 with col_test:
     st.markdown("<br>", unsafe_allow_html=True)
     if st.button("🔌 Test FTP", use_container_width=True):
@@ -505,6 +716,15 @@ with col_guide:
     st.markdown("<br>", unsafe_allow_html=True)
     if st.button("📖 Guide", use_container_width=True):
         st.session_state.show_guidelines = not st.session_state.show_guidelines
+
+# ── Page buttons ──────────────────────────────────────────────────────────────
+nav_upload, nav_paste = st.columns(2)
+nav_upload.button("📄 Upload Word file", key="nav_upload", use_container_width=True,
+                  type="secondary" if on_paste_page else "primary",
+                  on_click=go_to_page, args=("upload",))
+nav_paste.button("📋 Paste from Word", key="nav_paste", use_container_width=True,
+                 type="primary" if on_paste_page else "secondary",
+                 on_click=go_to_page, args=("paste",))
 
 st.divider()
 
@@ -597,6 +817,12 @@ if st.session_state.previewing_draft:
 
 # ── Main content ──────────────────────────────────────────────────────────────
 elif doc:
+    if on_paste_page:
+        st.button("← Paste another blog", on_click=paste_another)
+    if doc["title"] == "Untitled":
+        st.warning("No title found. Use the Heading 1 style for the blog title in Word, then upload or paste again.")
+    if on_paste_page and st.session_state.get("skipped_images"):
+        st.warning(f"{st.session_state.skipped_images} image(s) could not be pasted. Upload the .docx to keep images.")
     faq_format = "Auto detect"
     if doc['faq_html']:
         st.markdown("#### ❓ FAQ Format")
@@ -716,7 +942,7 @@ elif doc:
                         st.warning(f"⚠️ Listing update failed: {msg2}")
                     st.success(f"🎉 Live at: [{site_url}/blog/{final_slug}]({site_url}/blog/{final_slug})")
                     st.balloons()
-                    st.session_state.parsed_doc = None
+                    st.session_state[doc_key] = None
                 else:
                     st.error(f"❌ Upload failed: {msg}")
 
@@ -734,11 +960,21 @@ elif doc:
             save_draft_locally(doc['title'], final_slug, html_content,
                                edited_meta_title, edited_meta_desc)
             st.success("💾 Draft saved! See below to preview and publish.")
-            st.session_state.parsed_doc = None
+            st.session_state[doc_key] = None
+
+elif on_paste_page:
+    st.markdown("### 📋 Paste from Word")
+    st.caption("In Word, press Ctrl+A then Ctrl+C. Click the box, press Ctrl+V, then click **Use this content**. "
+               "Click 📖 Guide for the format.")
+    pasted = get_paste_box()(key=f"paste_{st.session_state.get('input_round', 0)}", default=None)
+    if pasted and pasted["id"] != st.session_state.get("last_paste_id"):
+        st.session_state.last_paste_id  = pasted["id"]
+        st.session_state.pasted_doc     = extract_fields(pasted["html"])
+        st.session_state.skipped_images = pasted["skipped_images"]
+        st.rerun()
 
 else:
-    if not st.session_state.previewing_draft:
-        st.info("👈 Upload your Word file in the sidebar to get started, or click 📖 Guide.")
+    st.info("👈 Upload your Word file in the sidebar to get started, or click **📋 Paste from Word** above.")
 
 # ── Drafts section ────────────────────────────────────────────────────────────
 st.divider()
